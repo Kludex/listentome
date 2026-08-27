@@ -13,14 +13,10 @@ dependencies = [
     "typing_extensions>=4.12",
 ]
 
-[project.optional-dependencies]
-numpy = ["numpy>=1.26"]
-
 [dependency-groups]
 dev = [
     "coverage>=7",
     "mypy>=1.14",
-    "numpy>=1.26",
     "pytest>=8",
     "ruff>=0.9",
 ]

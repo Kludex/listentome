@@ -109,15 +109,3 @@ These run the async streams on an internal `anyio` portal, so there is a single 
 Every stream accepts a `backend` argument satisfying the `Backend` protocol. Inject a fake backend in tests to
 drive streams without any audio device - see `tests/fake_backend.py` for a reference implementation.
 
-## NumPy
-
-NumPy is optional. Install `listentome[numpy]` and convert blocks at the edges:
-
-```python
-import listentome as ltm
-from listentome.numpy import from_array, to_array
-
-block = ltm.record(1.0, samplerate=48_000, channels=2)
-array = to_array(block, channels=2, dtype="float32")
-ltm.play(from_array(array * 0.5, dtype="float32"), samplerate=48_000, channels=2)
-```
