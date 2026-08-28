@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+
 import anyio
 import pytest
 
@@ -122,3 +124,47 @@ def test_invalid_parameters(backend: FakeBackend) -> None:
 def test_duplex_invalid_max_buffered_blocks(backend: FakeBackend) -> None:
     with pytest.raises(ValueError):
         ltm.DuplexStream(samplerate=48_000, channels=1, max_buffered_blocks=-1, backend=backend)
+
+
+async def test_output_stream_write_async_iterable(backend: FakeBackend) -> None:
+    async with ltm.OutputStream(samplerate=48_000, channels=1, dtype="int16", blocksize=128, backend=backend) as stream:
+
+        async def blocks() -> AsyncIterator[bytes]:
+            yield b"\x01" * 256
+            yield b"\x02" * 256
+
+        await stream.write(blocks())
+    assert b"\x01" * 256 + b"\x02" * 256 in bytes(backend.streams[0].written)
+
+
+async def test_duplex_stream_write_async_iterable(backend: FakeBackend) -> None:
+    async with ltm.DuplexStream(samplerate=48_000, channels=1, dtype="int16", blocksize=128, backend=backend) as stream:
+
+        async def blocks() -> AsyncIterator[bytes]:
+            yield b"\x01" * 256
+            yield b"\x02" * 256
+
+        await stream.write(blocks())
+    assert b"\x01" * 256 + b"\x02" * 256 in bytes(backend.streams[0].written)
+
+
+async def test_output_stream_clear_drops_unplayed_audio() -> None:
+    backend = FakeBackend(interval=0.02)
+    async with ltm.OutputStream(samplerate=48_000, channels=1, blocksize=64, backend=backend) as stream:
+        payload = b"\x01" * (stream.blockbytes * 100)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(stream.write, payload)
+            await anyio.sleep(0.05)
+            dropped = stream.clear()
+        assert 0 < dropped <= len(payload)
+        assert stream.clear() == 0
+
+
+async def test_duplex_stream_clear_drops_unplayed_audio() -> None:
+    backend = FakeBackend(interval=0.02)
+    async with ltm.DuplexStream(samplerate=48_000, channels=1, blocksize=64, backend=backend) as stream:
+        payload = b"\x01" * (stream.blockbytes * 100)
+        await stream.write(payload)
+        dropped = stream.clear()
+        assert 0 < dropped <= len(payload)
+        await stream.drain()
