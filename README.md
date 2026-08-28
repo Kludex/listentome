@@ -82,6 +82,10 @@ async def main() -> None:
 anyio.run(main)
 ```
 
+`write()` also accepts an async iterable of blocks and plays it block by block, so a whole audio
+stream can be one call. `clear()` drops audio that was written but not yet played - for barge-in,
+when the listener interrupts and the buffered tail should not be heard.
+
 ### Duplex
 
 `DuplexStream` captures and plays through the same device pair - `read()` (or `async for`) for
@@ -115,15 +119,9 @@ disappears into the library:
 import anyio
 
 import listentome as ltm
-from pydantic_ai import Agent, PartDeltaEvent, SpeechPartDelta
+from pydantic_ai import Agent
 
-# OpenAI's realtime models speak and listen in 24 kHz mono PCM16 audio.
-SAMPLE_RATE = 24_000
-BLOCK_SIZE = 2_400  # 100 ms per audio block
-
-agent = Agent(
-    instructions="You are a friendly voice assistant. Keep your replies short and conversational."
-)
+agent = Agent(instructions="You are a friendly voice assistant. Keep your replies short and conversational.")
 
 
 @agent.tool_plain
@@ -133,43 +131,36 @@ def get_weather(city: str) -> str:
 
 
 async def main() -> None:
-    mic = ltm.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=BLOCK_SIZE)
-    speaker = ltm.OutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=BLOCK_SIZE)
+    async with agent.realtime("openai:gpt-realtime").session() as session:
+        # The session reports the sample rates this model listens and speaks at.
+        mic = ltm.InputStream(
+            samplerate=session.audio_input_sample_rate,
+            channels=1,
+            dtype="int16",
+            blocksize=session.audio_input_sample_rate // 10,  # 100 ms per block
+        )
+        speaker = ltm.OutputStream(samplerate=session.audio_output_sample_rate, channels=1, dtype="int16")
 
-    async with (
-        agent.realtime("openai:gpt-realtime").session() as session,
-        mic,
-        speaker,
-        anyio.create_task_group() as tg,
-    ):
-
-        async def stream_mic() -> None:
-            async for block in mic:
-                await session.send_audio(block)
-
-        tg.start_soon(stream_mic)
-        print("Listening - start talking (Ctrl-C to quit).")
-
-        async for event in session:
-            match event:
-                case PartDeltaEvent(delta=SpeechPartDelta(audio_chunk=chunk)) if chunk:
-                    await speaker.write(chunk)
-
-        tg.cancel_scope.cancel()
+        async with mic, speaker, anyio.create_task_group() as tg:
+            tg.start_soon(session.send_audio, mic)  # the microphone is an async iterator of blocks
+            print("Listening - start talking (Ctrl-C to quit).")
+            await speaker.write(session.stream_audio())  # the speaker plays the model's audio stream
 
 
 anyio.run(main)
 ```
 
-The mic loop is `async for block in mic` - the drop-oldest queue is the stream's own overflow
-policy. The speaker is `await speaker.write(chunk)` - `write()` suspends until the device consumed
-the audio, so the model's audio never runs unboundedly ahead of what the user hears.
+The microphone is an async iterator that `session.send_audio()` consumes directly - the drop-oldest
+queue is the stream's own overflow policy. The speaker drains `session.stream_audio()` block by
+block - `write()` suspends until the device consumed each block, so the model's audio never runs
+unboundedly ahead of what the user hears.
 
 > [!NOTE]
 > **Barge-in.** A production assistant also handles interruption: on
-> `RealtimeInputSpeechStartEvent`, stop feeding the speaker and call `session.interrupt()` with how
-> much was actually played. See the [Pydantic AI realtime docs](https://ai.pydantic.dev/) for the
-> full event set.
+> `RealtimeInputSpeechStartEvent`, stop feeding the speaker, drop the unplayed tail with
+> `speaker.clear()`, and call `session.interrupt()` with how much was actually played. See the
+> [Pydantic AI voice assistant example](https://ai.pydantic.dev/examples/realtime-voice/) for the
+> full loop.
 
 ## Devices
 

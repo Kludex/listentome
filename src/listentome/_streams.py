@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import AsyncIterable
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
@@ -203,15 +204,37 @@ class OutputStream(_StreamBase):
         await self._open(input_channels=0, output_channels=self.channels)
         return self
 
-    async def write(self, data: bytes) -> None:
-        self._raw_stream()
-        self._pending.extend(data)
-        await self.drain()
+    async def write(self, data: bytes | AsyncIterable[bytes]) -> None:
+        """Play raw bytes, returning once the device consumed them.
+
+        An async iterable of blocks - a realtime model's audio stream - is played block by
+        block: each block is consumed by the device before the next one is pulled, so the
+        source is drained at playback pace.
+        """
+        if isinstance(data, bytes):
+            self._raw_stream()
+            self._pending.extend(data)
+            await self.drain()
+        else:
+            async for block in data:
+                await self.write(block)
 
     async def drain(self) -> None:
         self._raw_stream()
         while self._pending:
             await self._wait_wakeup()
+
+    def clear(self) -> int:
+        """Drop audio that was written but not yet played, returning the number of bytes dropped.
+
+        For barge-in: when the listener interrupts, the buffered tail should not be heard. A
+        concurrent `write()` or `drain()` returns as if the dropped audio had been played.
+        """
+        self._raw_stream()
+        dropped = len(self._pending)
+        self._pending.clear()
+        self._wakeup.set()
+        return dropped
 
 
 class DuplexStream(_StreamBase):
@@ -278,14 +301,38 @@ class DuplexStream(_StreamBase):
                 raise Overflow("input blocks were dropped because the consumer fell behind")
         return self._blocks.popleft()
 
-    async def write(self, data: bytes) -> None:
-        self._raw_stream()
-        self._pending.extend(data)
+    async def write(self, data: bytes | AsyncIterable[bytes]) -> None:
+        """Queue raw bytes for playback, or play an async iterable of blocks.
+
+        A single block returns immediately; call `drain()` to wait for playback. An async
+        iterable is played block by block - each block is drained before the next one is
+        pulled, so an unbounded source is consumed at playback pace.
+        """
+        if isinstance(data, bytes):
+            self._raw_stream()
+            self._pending.extend(data)
+        else:
+            async for block in data:
+                self._raw_stream()
+                self._pending.extend(block)
+                await self.drain()
 
     async def drain(self) -> None:
         self._raw_stream()
         while self._pending:
             await self._wait_wakeup()
+
+    def clear(self) -> int:
+        """Drop audio that was written but not yet played, returning the number of bytes dropped.
+
+        For barge-in: when the listener interrupts, the buffered tail should not be heard. A
+        concurrent `write()` or `drain()` returns as if the dropped audio had been played.
+        """
+        self._raw_stream()
+        dropped = len(self._pending)
+        self._pending.clear()
+        self._wakeup.set()
+        return dropped
 
 
 def play(
